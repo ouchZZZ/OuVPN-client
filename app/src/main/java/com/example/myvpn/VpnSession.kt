@@ -15,6 +15,7 @@ internal class VpnSession(
     private val publish: (MyVpnService.Status) -> Unit,
     private val report: (RouteReport) -> Unit,
     private val stop: () -> Unit,
+    private val isStopping: () -> Boolean,
 ) : VpnController {
     private val backend by lazy { GoBackend(context) }
     private var relay: LocalWireGuardRelay? = null
@@ -41,11 +42,7 @@ internal class VpnSession(
         try {
             if (fullCheck) {
                 val probe = tester ?: return
-                val original = connected
-                try { scan(probe, exhaustive = true, includeUpload = true) }
-                finally {
-                    if (original != null && !Thread.currentThread().isInterrupted) restore(original)
-                }
+                withPausedTransport { pause -> scan(probe, pause, includeUpload = true) }
                 lastNotice = "Полная проверка завершена"
                 stable()
                 return
@@ -53,7 +50,7 @@ internal class VpnSession(
             checkNotNull(request)
             if (request.mode == MyVpnService.Mode.TEST) {
                 val probe = RouteTester(context, checkNotNull(request.config))
-                scan(probe, exhaustive = true, includeUpload = true)
+                scan(probe, {}, includeUpload = true)
                 publish(MyVpnService.Status(false, "Полная проверка завершена"))
                 stop()
                 return
@@ -71,8 +68,14 @@ internal class VpnSession(
                 stable()
             }
         } catch (error: InterruptedException) {
+            ScanLog.signal(ScanLog.Outcome.INTERRUPTED)
             Thread.currentThread().interrupt()
+            if (!isStopping()) {
+                lastNotice = "Операция прервана"
+                stable()
+            }
         } catch (_: Exception) {
+            ScanLog.signal(ScanLog.Outcome.ERROR)
             if (relay == null || peer == null) {
                 publish(MyVpnService.Status(false, "Не удалось запустить WireGuard или проверку"))
                 stop()
@@ -128,7 +131,7 @@ internal class VpnSession(
             // The probe uses the same WireGuard key. Pause traffic without tearing down the active transport.
             local.route(null)
             try {
-                val result = WifiHandover.compare(original, candidate) { probe.home(it) }
+                val result = WifiHandover.compare(original, candidate) { NodeSurvey.attempt { probe.home(it) } }
                 val winner = result.best
                 if (underlyingNetwork() == current && winner != null) {
                     if (winner.key != original?.key) restore(winner)
@@ -166,9 +169,14 @@ internal class VpnSession(
         val cached = RouteHistory.best(history, nodes, EgressMode.HOME)
         RouteHistory.tryCached(cached, { route ->
             show("Короткая проверка последнего лучшего маршрута…", true)
-            val speed = sample(route, light = true)
-            val ready = speed != null && speed.downloadMbps >= RoutePolicy.SLOW_MBPS &&
-                NodeSurvey.attempt { restore(route); true } == true
+            val ready = withPausedTransport { pause ->
+                pause()
+                val speed = NodeSurvey.attempt {
+                    ScanLog.measure(ScanLog.Stage.CACHED_WIREGUARD, null) { checkNotNull(tester).home(route, light = true) }
+                }
+                speed != null && speed.downloadMbps >= RoutePolicy.SLOW_MBPS &&
+                    NodeSurvey.attempt { restore(route); true } == true
+            }
             if (ready) {
                 stable()
             } else {
@@ -179,33 +187,33 @@ internal class VpnSession(
     }
 
     private fun choose() {
-        val outcome = scan(checkNotNull(tester), exhaustive = true)
-        val best = outcome.best
-        if (best == null) {
-            suspendPackets()
-            connected = null
-        } else {
-            restore(best)
-            lastNotice = outcome.home[best.key]?.takeIf { it.downloadMbps < RoutePolicy.SLOW_MBPS }?.let { "Ниже 1 Мбит/с" }
+        withPausedTransport { pause ->
+            val outcome = scan(checkNotNull(tester), pause)
+            val best = outcome.best
+            if (best == null) {
+                val kept = transport?.alive == true
+                ScanLog.record(ScanLog.Stage.ROUTE, null, if (kept) ScanLog.Outcome.KEPT_ROUTE else ScanLog.Outcome.NO_ROUTE)
+                if (kept) lastNotice = "Автопроверка не нашла другой маршрут · оставлен текущий"
+            } else {
+                restore(best)
+                lastNotice = outcome.home[best.key]?.takeIf { it.downloadMbps < RoutePolicy.SLOW_MBPS }?.let { "Ниже 1 Мбит/с" }
+            }
         }
         stable()
     }
 
-    private fun scan(probe: RouteTester, exhaustive: Boolean, includeUpload: Boolean = false): RouteReport {
-        var paused = false
+    private fun scan(probe: RouteTester, pause: () -> Unit, includeUpload: Boolean = false): RouteReport {
         val nodes = SubscriptionRepository.list(context).flatMap { it.namedNodes() }
-        val result = probe.scan(nodes, isWifi(), exhaustive, { route ->
-            if (!paused) { suspendPackets(); paused = true }
+        val result = probe.scan(nodes, isWifi(), exhaustive = true, { route ->
+            pause()
             probe.home(route, includeUpload = includeUpload)
         }, { text -> show(text, true) }, includeUpload)
         report(result)
         return result
     }
 
-    private fun sample(route: HomeRoute, light: Boolean = false): NodeSpeed? {
-        suspendPackets()
-        return checkNotNull(tester).home(route, light)
-    }
+    private fun <R> withPausedTransport(action: (() -> Unit) -> R): R =
+        RoutePause({ transport }, { relay?.route(it?.address) }, canResume = { !isStopping() }).run(action)
 
     private fun suspendPackets() {
         relay?.route(null)
@@ -219,12 +227,14 @@ internal class VpnSession(
         val ready = checkNotNull(tester).transport(route)
         val before = peerStats()
         try { local.route(ready.address) } catch (e: Exception) { ready.close(); throw e }
-        transport?.close()
+        val previous = transport
         transport = ready
         connected = route
         routeAt = SystemClock.elapsedRealtime()
         rxAtSwitch = before?.rxBytes() ?: 0L
         switchedAtWall = System.currentTimeMillis()
+        ScanLog.record(ScanLog.Stage.ROUTE, null, ScanLog.Outcome.OK)
+        try { previous?.close() } catch (_: Exception) { ScanLog.signal(ScanLog.Outcome.ERROR) }
     }
 
     private fun peerStats(): com.wireguard.android.backend.Statistics.PeerStats? {

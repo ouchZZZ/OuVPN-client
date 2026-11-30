@@ -13,9 +13,16 @@ class RoutePolicyTest {
         assertFalse(RoutePolicy.fastDirect(wifi = true, exhaustive = false, speed = score(9.9)))
     }
 
+    @Test fun fullCheckAlsoTestsPingRespondersWithoutOuterSpeed() {
+        val pings = (1..8).associateWith { if (it == 8) null else it.toLong() }
+        val speeds = mapOf(6 to score(25.0), 7 to score(20.0))
+        assertEquals(listOf(6, 7, 1, 2, 3, 4, 5), RoutePolicy.homeCandidates(speeds, pings, full = true))
+        assertEquals(listOf(6, 7, 1, 2, 3), RoutePolicy.homeCandidates(speeds, pings, full = false))
+    }
+
     @Test fun candidateLimitCountsNodesSeparatelyFromTheDirectRoute() {
         val candidates = (1..8).associateWith { score(it.toDouble()) }
-        assertEquals(listOf(8, 7, 6, 5, 4), RoutePolicy.shortlist(candidates))
+        assertEquals(listOf(8, 7, 6, 5, 4), RoutePolicy.homeCandidates(candidates, emptyMap(), full = false))
     }
 
     @Test fun belowTenOnlyDownloadSpeedMatters() {

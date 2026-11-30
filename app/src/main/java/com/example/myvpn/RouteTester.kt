@@ -26,7 +26,7 @@ internal class RouteTester(private val context: Context, config: Config) {
         iface.keyPair.privateKey.toBase64(), peer.publicKey.toBase64(), peer.preSharedKey.orElse(null)?.toBase64(), iface.mtu.orElse(1280))
 
     fun home(route: HomeRoute, light: Boolean = false, includeUpload: Boolean = false): NodeSpeed? =
-        attempt { SpeedCheck.home(context, spec, route.node, light, includeUpload) }
+        SpeedCheck.home(context, spec, route.node, light, includeUpload)
 
     fun scan(
         nodes: List<ProxyNode>, wifi: Boolean, exhaustive: Boolean,
@@ -35,27 +35,34 @@ internal class RouteTester(private val context: Context, config: Config) {
     ): RouteReport {
         val direct = HomeRoute()
         val home = linkedMapOf<String, NodeSpeed?>()
+        fun measure(route: HomeRoute, id: Int): NodeSpeed? =
+            NodeSurvey.attempt { ScanLog.measure(ScanLog.Stage.WIREGUARD_SPEED, id) { sampleHome(route) } }
         if (wifi) {
             progress("Проверяем прямой WireGuard…")
-            home[direct.key] = sampleHome(direct)
+            home[direct.key] = measure(direct, 0)
             if (RoutePolicy.fastDirect(wifi, exhaustive, home[direct.key])) return RouteReport(home = home, best = direct)
         }
 
-        val labels = nodes.associateBy { it.link }
+        val unique = nodes.distinctBy { it.link }
+        val labels = unique.associateBy { it.link }
+        val ids = unique.mapIndexed { index, node -> node.link to index + 1 }.toMap()
         val survey = NodeSurvey.run(context, nodes, progress, includeUpload)
         val outer = survey.outer
         if (!home.containsKey(direct.key)) {
             progress("Проверяем прямой WireGuard…")
-            home[direct.key] = sampleHome(direct)
+            home[direct.key] = measure(direct, 0)
         }
-        val short = RoutePolicy.shortlist(outer.mapNotNull { (key, speed) -> speed?.let { key to it } }.toMap())
-        short.forEachIndexed { index, key ->
+        val candidates = RoutePolicy.homeCandidates(outer.mapNotNull { (key, speed) -> speed?.let { key to it } }.toMap(),
+            survey.ping, full = includeUpload)
+        candidates.forEachIndexed { index, key ->
             NodeSurvey.interrupted()
-            progress("Замер через WireGuard · ${index + 1}/${short.size}")
-            home[key] = sampleHome(HomeRoute(labels.getValue(key)))
+            progress("Замер через WireGuard · ${index + 1}/${candidates.size}")
+            home[key] = measure(HomeRoute(labels.getValue(key)), ids.getValue(key))
         }
         val best = RoutePolicy.ranked(home.mapNotNull { (key, speed) -> speed?.let { key to it } }.toMap()).firstOrNull()
             ?.let { HomeRoute(labels[it]) }
+        ScanLog.record(ScanLog.Stage.ROUTE, best?.let { ids[it.key] ?: 0 },
+            if (best == null) ScanLog.Outcome.NO_ROUTE else ScanLog.Outcome.CANDIDATE)
         return RouteReport(survey.ping, outer, home, best)
     }
 
@@ -66,11 +73,6 @@ internal class RouteTester(private val context: Context, config: Config) {
         val process = SingBoxProcess.relay(context, route.node, endpoint.host, endpoint.port)
         RouteTransport(InetSocketAddress("127.0.0.1", process.port), process)
     }
-
-    private fun interrupted() { if (Thread.currentThread().isInterrupted) throw InterruptedException() }
-    private fun <T> attempt(run: () -> T): T? = try { interrupted(); run() }
-        catch (e: InterruptedException) { throw e }
-        catch (_: Exception) { null }
 }
 
 internal class RouteTransport(val address: InetSocketAddress, private val core: SingBoxProcess?) : AutoCloseable {

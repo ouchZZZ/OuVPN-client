@@ -14,6 +14,7 @@ internal object NodeSurvey {
     internal fun run(nodes: List<ProxyNode>, progress: (String) -> Unit,
         ping: (ProxyNode) -> Long?, measure: (ProxyNode) -> NodeSpeed?): RouteReport {
         val candidates = nodes.distinctBy { it.link }
+        val ids = candidates.mapIndexed { index, node -> node.link to index + 1 }.toMap()
         val pings = linkedMapOf<String, Long?>()
         val pool = Executors.newFixedThreadPool(PARALLEL_PINGS)
         try {
@@ -21,7 +22,12 @@ internal object NodeSurvey {
                 interrupted()
                 progress("Проверка доступности · ${pings.size + 1}–${pings.size + batch.size}/${candidates.size}")
                 val results = pool.invokeAll(batch.map { node -> Callable { attempt { ping(node) } } })
-                batch.zip(results).forEach { (node, result) -> pings[node.link] = result.get() }
+                batch.zip(results).forEach { (node, result) ->
+                    val latency = result.get()
+                    pings[node.link] = latency
+                    ScanLog.record(ScanLog.Stage.PING, ids.getValue(node.link),
+                        if (latency == null) ScanLog.Outcome.UNAVAILABLE else ScanLog.Outcome.OK, latency)
+                }
             }
         } finally { pool.shutdownNow() }
         val reachable = candidates.filter { pings[it.link] != null }
@@ -29,7 +35,7 @@ internal object NodeSurvey {
         reachable.forEachIndexed { index, node ->
             interrupted()
             progress("Замер скорости · ${index + 1}/${reachable.size}")
-            speeds[node.link] = attempt { measure(node) }
+            speeds[node.link] = attempt { ScanLog.measure(ScanLog.Stage.NODE_SPEED, ids.getValue(node.link)) { measure(node) } }
         }
         val bestKey = RoutePolicy.ranked(speeds.mapNotNull { (key, value) -> value?.let { key to it } }.toMap()).firstOrNull()
         val best = candidates.firstOrNull { it.link == bestKey }?.let(::HomeRoute)

@@ -93,10 +93,26 @@ class MyVpnService : Service() {
                     mutableReport.value = runCatching { SavedVpnState.saveReport(this, request?.config, latest) }.getOrDefault(latest)
                 }
                 val controller = session ?: when (egress) {
-                    EgressMode.HOME -> VpnSession(this, ::publish, updateReport, ::stopSelf)
+                    EgressMode.HOME -> VpnSession(this, ::publish, updateReport, ::stopSelf) { stopping }
                     EgressMode.NODE -> ProxyOnlySession(this, ::publish, updateReport, ::stopSelf)
                 }.also { session = it }
-                controller.run(request, fullCheck)
+                val kind = when {
+                    fullCheck || request?.mode == Mode.TEST -> if (egress == EgressMode.HOME) ScanLog.Kind.FULL_HOME else ScanLog.Kind.FULL_NODE
+                    request?.mode == Mode.AUTO -> if (egress == EgressMode.HOME) ScanLog.Kind.AUTO_HOME else ScanLog.Kind.AUTO_NODE
+                    else -> null
+                }
+                if (kind == null) controller.run(request, fullCheck) else {
+                    @Suppress("DEPRECATION")
+                    val version = packageManager.getPackageInfo(packageName, 0).versionCode
+                    val log = ScanLog(android.os.Build.VERSION.SDK_INT, kind, versionCode = version)
+                    try {
+                        ScanLog.capture(log) {
+                            ScanLog.signal(ScanLog.Outcome.START)
+                            try { controller.run(request, fullCheck) }
+                            finally { ScanLog.signal(ScanLog.Outcome.FINISHED) }
+                        }
+                    } finally { runCatching { ScanLogStore.save(this, log) } }
+                }
             }
         }
         return START_NOT_STICKY

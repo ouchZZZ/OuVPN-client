@@ -10,7 +10,12 @@ internal object RoutePolicy {
     fun fastDirect(wifi: Boolean, exhaustive: Boolean, speed: NodeSpeed?): Boolean =
         wifi && !exhaustive && speed != null && speed.downloadMbps >= DIRECT_WIFI_MBPS
 
-    fun <T> shortlist(scores: Map<T, NodeSpeed>): List<T> = ranked(scores).take(HOME_CANDIDATES)
+
+    fun <T> homeCandidates(scores: Map<T, NodeSpeed>, pings: Map<T, Long?>, full: Boolean): List<T> {
+        val fallback = pings.entries.mapNotNull { (key, ping) -> ping?.let { key to it } }.sortedBy { it.second }.map { it.first }
+        val candidates = (ranked(scores) + fallback).distinct()
+        return if (full) candidates else candidates.take(HOME_CANDIDATES)
+    }
 
     fun <T> ranked(scores: Map<T, NodeSpeed>): List<T> = scores.entries.sortedWith(
         compareByDescending<Map.Entry<T, NodeSpeed>> { it.value.downloadMbps >= RESPONSIVE_MIN_MBPS }

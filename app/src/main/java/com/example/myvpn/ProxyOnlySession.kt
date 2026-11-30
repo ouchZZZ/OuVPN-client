@@ -72,7 +72,9 @@ internal class ProxyOnlySession(
         val cached = RouteHistory.best(history, nodes(), EgressMode.NODE)?.node
         RouteHistory.tryCached(cached, { node ->
             busy("Короткая проверка последней лучшей ноды…")
-            val speed = NodeSurvey.attempt { SpeedCheck.measure(context, node, light = true) }
+            val speed = NodeSurvey.attempt {
+                ScanLog.measure(ScanLog.Stage.CACHED_NODE, null) { SpeedCheck.measure(context, node, light = true) }
+            }
             val ready = speed != null && speed.downloadMbps >= RoutePolicy.SLOW_MBPS &&
                 NodeSurvey.attempt { activate(node); true } == true
             if (!ready) report(RouteReport(outer = mapOf(node.link to null), egress = EgressMode.NODE))
@@ -92,6 +94,7 @@ internal class ProxyOnlySession(
                 return
             }
         }
+        ScanLog.record(ScanLog.Stage.ROUTE, null, ScanLog.Outcome.NO_ROUTE)
         pause()
     }
 
@@ -109,6 +112,7 @@ internal class ProxyOnlySession(
             throw e
         }
         current = node
+        ScanLog.record(ScanLog.Stage.ROUTE, null, ScanLog.Outcome.OK)
     }
 
     private fun pause() {
@@ -142,8 +146,9 @@ internal class ProxyOnlySession(
 
     private fun guarded(action: () -> Unit) {
         try { action() }
-        catch (e: InterruptedException) { Thread.currentThread().interrupt() }
+        catch (e: InterruptedException) { ScanLog.signal(ScanLog.Outcome.INTERRUPTED); Thread.currentThread().interrupt() }
         catch (e: Exception) {
+            ScanLog.signal(ScanLog.Outcome.ERROR)
             notice = if (tun == null && android.os.Build.VERSION.SDK_INT < 29) "Режим через ноду требует Android 10 или новее."
                 else "Не удалось запустить подключение или проверку ноды"
             if (tun == null) {

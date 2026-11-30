@@ -54,6 +54,17 @@ class MainActivity : AppCompatActivity() {
 
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { render() }
 
+    private val exportTestLog = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri != null) perform {
+            withContext(Dispatchers.IO) {
+                val data = ScanLogStore.read(applicationContext) ?: throw IOException()
+                val stream = contentResolver.openOutputStream(uri, "wt") ?: throw IOException()
+                stream.use { it.write(data) }
+            }
+            show("Лог сохранён. Его можно отправить как файл.")
+        }
+    }
+
     private val vpnPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val selection = pending
         pending = null
@@ -198,6 +209,13 @@ class MainActivity : AppCompatActivity() {
             page.addView(button("Перейти в авторежим") { connect(MyVpnService.Mode.AUTO) })
         }
         page.addView(button("Проверить VPN", (state.active || ready) && !state.busy && !busy, click = ::fullCheck))
+        page.addView(button("Выгрузить лог теста", !state.busy && !busy) {
+            perform {
+                if (withContext(Dispatchers.IO) { ScanLogStore.read(applicationContext) } == null) {
+                    show("Лога пока нет. Сначала запусти «Проверить VPN».")
+                } else exportTestLog.launch("ouvpn-test-log.txt")
+            }
+        })
         page.addView(CheckBox(this).apply {
             text = "Домашний WireGuard поверх подписок"
             isChecked = homeEnabled()

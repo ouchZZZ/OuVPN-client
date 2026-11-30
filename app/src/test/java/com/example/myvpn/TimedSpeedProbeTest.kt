@@ -3,12 +3,39 @@ package com.example.myvpn
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.io.IOException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TimedSpeedProbeTest {
+    @Test fun slotRecoversAfterTransientCleanupFailureWithoutRunningProbesConcurrently() {
+        val attempts = AtomicInteger()
+        val mayExit = CountDownLatch(1)
+        val cleaned = CountDownLatch(1)
+        val probe = TimedSpeedProbe(600)
+        try {
+            runCatching {
+                probe.run(onTimeout = { null }) {
+                    probe.own(AutoCloseable {
+                        attempts.incrementAndGet()
+                        if (mayExit.count != 0L) throw IOException("process not exited yet")
+                        cleaned.countDown()
+                    })
+                    "first"
+                }
+            }
+            assertTrue(attempts.get() > 0)
+            assertNull(TimedSpeedProbe(150).run(onTimeout = { null }) { "must not start" })
+        } finally { mayExit.countDown() }
+        assertEquals("next", TimedSpeedProbe(2000).run(onTimeout = { null }) {
+            assertEquals(0L, cleaned.count)
+            "next"
+        })
+    }
+
     @Test fun timeoutDoesNotAdmitAnotherBandwidthProbeWhileFirstStillRuns() {
         val started = CountDownLatch(1)
         val release = CountDownLatch(1)
@@ -32,6 +59,33 @@ class TimedSpeedProbeTest {
             assertTrue("a bandwidth probe started before the prior work exited", !secondRan.get())
         } finally { release.countDown() }
         assertTrue(exited.await(1, TimeUnit.SECONDS))
+    }
+
+    @Test fun nextBandwidthProbeWaitsForTimedOutWorkerAndStillRuns() {
+        val release = CountDownLatch(1)
+        val started = CountDownLatch(1)
+        val releasing = CountDownLatch(1)
+        val cleanup = Thread {
+            releasing.await()
+            Thread.sleep(200)
+            release.countDown()
+        }.apply { isDaemon = true; start() }
+        try {
+            assertNull(TimedSpeedProbe(300).run(onTimeout = { null }) {
+                started.countDown()
+                while (release.count > 0) {
+                    try { release.await() } catch (_: InterruptedException) { /* emulate blocking I/O */ }
+                }
+                "late"
+            })
+            assertEquals(0L, started.count)
+            releasing.countDown()
+            assertEquals("next", TimedSpeedProbe(2000).run(onTimeout = { null }) { "next" })
+        } finally {
+            releasing.countDown()
+            release.countDown()
+            cleanup.join(1000)
+        }
     }
 
     @Test fun deadlineClosesOwnedTransportAndReturnsPartialMeasurement() {

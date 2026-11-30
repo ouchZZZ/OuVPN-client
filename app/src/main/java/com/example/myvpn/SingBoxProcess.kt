@@ -23,6 +23,7 @@ internal class SingBoxProcess(private val process: Process, val port: Int) : Aut
     }
 
     private fun abortProbe() {
+        if (!process.isAlive) return
         process.destroyForcibly()
         val interrupted = Thread.interrupted()
         try {
@@ -129,6 +130,7 @@ internal object SpeedCheck {
             download(proxy(start(attempt)), attempt.deadline, sample, requested = if (light) 128 * 1024 else DOWN_BYTES)
         } ?: return null
         if (!includeUpload) return down
+        ScanLog.signal(ScanLog.Outcome.UPLOAD_START)
         val uploadAttempt = TimedSpeedProbe(budgetMs)
         val up = NodeSurvey.attempt {
             uploadAttempt.run(onTimeout = { null }) { upload(proxy(start(uploadAttempt))) }

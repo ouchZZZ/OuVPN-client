@@ -14,7 +14,7 @@ internal class TimedSpeedProbe(budgetMs: Long, ping: Boolean = false) {
     private val pool = if (ping) pings else bandwidth
     private var resource: AutoCloseable? = null
     private var closed = false
-    @Volatile private var cleanupFailed = false
+
 
     @Synchronized fun own(value: AutoCloseable) {
         check(resource == null)
@@ -27,40 +27,70 @@ internal class TimedSpeedProbe(budgetMs: Long, ping: Boolean = false) {
 
     fun <T> run(onTimeout: () -> T?, work: () -> T?): T? {
         val remaining = deadline - System.nanoTime()
-        if (remaining <= 0 || !pool.slots.tryAcquire()) return onTimeout()
+        if (remaining <= 0) {
+            ScanLog.signal(ScanLog.Outcome.DEADLINE)
+            return onTimeout()
+        }
+        if (!pool.slots.tryAcquire(remaining, TimeUnit.NANOSECONDS)) {
+            ScanLog.signal(ScanLog.Outcome.SLOT_BUSY)
+            return onTimeout()
+        }
+        if (System.nanoTime() >= deadline) {
+            pool.slots.release()
+            ScanLog.signal(ScanLog.Outcome.DEADLINE)
+            return onTimeout()
+        }
         val exited = CountDownLatch(1)
         val task = FutureTask<T?> {
             try { work() } finally { closeResource() }
         }
         pool.workers.execute {
             try { task.run() } finally {
-                // Future.cancel() only marks the Future done, not the worker. Keep this slot
-                // until work and cleanup actually exit; never reuse it after unconfirmed cleanup.
-                if (!cleanupFailed) pool.slots.release()
+                // A failed close does not prove the process is gone. Retain its handle and
+                // retry on the same worker, without admitting a second probe in the meantime.
+                retryCleanup()
+                pool.slots.release()
                 exited.countDown()
             }
         }
         return try {
             val result = task.get((deadline - System.nanoTime()).coerceAtLeast(0), TimeUnit.NANOSECONDS)
-            if (System.nanoTime() >= deadline) onTimeout() else result
+            if (System.nanoTime() >= deadline) { ScanLog.signal(ScanLog.Outcome.DEADLINE); onTimeout() } else result
         } catch (_: TimeoutException) {
+            ScanLog.signal(ScanLog.Outcome.DEADLINE)
             onTimeout()
         } catch (error: ExecutionException) {
             throw error.cause ?: error
         } finally {
             task.cancel(true)
-            try { closeResource() } finally { exited.await(CLEANUP_GRACE_MS, TimeUnit.MILLISECONDS) }
+            try { closeResource() } catch (_: Exception) {
+                ScanLog.signal(ScanLog.Outcome.CLEANUP_RETRY)
+            } finally {
+                if (!exited.await(CLEANUP_GRACE_MS, TimeUnit.MILLISECONDS)) ScanLog.signal(ScanLog.Outcome.CLEANUP_PENDING)
+            }
         }
     }
 
     @Synchronized private fun closeResource() {
         closed = true
-        val owned = resource
+        resource?.close()
         resource = null
-        try { owned?.close() } catch (error: Exception) {
-            cleanupFailed = true
-            throw error
-        }
+    }
+
+    private fun retryCleanup() {
+        // Probe cancellation must not cancel reaping its child process.
+        var interrupted = Thread.interrupted()
+        try {
+            while (true) {
+                try {
+                    closeResource()
+                    return
+                } catch (_: Exception) {
+                    try { Thread.sleep(CLEANUP_RETRY_MS) }
+                    catch (_: InterruptedException) { interrupted = true }
+                }
+            }
+        } finally { if (interrupted) Thread.currentThread().interrupt() }
     }
 
     private class ProbePool(capacity: Int) {
@@ -73,6 +103,7 @@ internal class TimedSpeedProbe(budgetMs: Long, ping: Boolean = false) {
 
     companion object {
         private const val CLEANUP_GRACE_MS = 500L
+        private const val CLEANUP_RETRY_MS = 250L
         internal const val PARALLEL_PINGS = 5
         private val pings = ProbePool(PARALLEL_PINGS)
         private val bandwidth = ProbePool(1)
